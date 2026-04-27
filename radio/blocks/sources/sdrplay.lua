@@ -178,6 +178,42 @@ function SDRplaySource:instantiate(frequency, rate, options)
     self.rspdx_hdr_bandwidth_supplied = self.options.rspdx_hdr_bandwidth ~= nil
     self.rspdx_hdr_bandwidth = self.options.rspdx_hdr_bandwidth or "1.700"
 
+    -- ------------------------------------------------------------
+    -- EXPERIMENTAL RUNTIME-CONTROL OPTIONS
+    -- ------------------------------------------------------------
+    --
+    -- These are intentionally for the user's experimental fork only.
+    -- They are NOT part of the clean upstream SDRplaySource patch.
+    --
+    -- retune_file:
+    --   Path to a small text file containing the desired station/tuned
+    --   frequency in Hz. Example:
+    --
+    --       echo 760000 > /tmp/rspduo_freq_hz
+    --
+    -- retune_offset:
+    --   Offset added inside SDRplaySource before updating the hardware
+    --   center frequency. Example:
+    --
+    --       retune file says 760000
+    --       retune_offset is 50000
+    --       hardware center becomes 810000
+    --
+    -- stop_file:
+    --   Path to a file whose existence requests a graceful stop.
+    --   Example:
+    --
+    --       touch /tmp/rspduo_stop
+    --
+    -- runtime_poll_interval:
+    --   Seconds between file polls. Keep this modest so the source does
+    --   not waste CPU.
+    self.retune_file = self.options.retune_file
+    self.retune_offset = tonumber(self.options.retune_offset or 0) or 0
+    self.stop_file = self.options.stop_file
+    self.runtime_poll_interval = tonumber(self.options.runtime_poll_interval or 0.05) or 0.05
+    self.runtime_last_retune_hz = nil
+
     self:add_type_signature({}, {block.Output("out", types.ComplexFloat32)})
 end
 
@@ -1110,6 +1146,126 @@ local function stream_callback_factory(...)
     return ffi.cast('sdrplay_api_StreamCallback_t', stream_callback)
 end
 
+-- ------------------------------------------------------------
+-- EXPERIMENTAL RUNTIME-CONTROL HELPERS
+-- ------------------------------------------------------------
+--
+-- These helpers are used only when retune_file and/or stop_file are
+-- supplied in the SDRplaySource options table.
+--
+-- They are deliberately simple:
+--   - read a number from a small text file
+--   - check whether a stop file exists
+--   - sleep briefly between polls
+--   - apply runtime RF retunes through sdrplay_api_Update_Tuner_Frf
+--
+-- This is intentionally a local fork feature, not an upstream-clean
+-- LuaRadio block-control API.
+local runtime_sleep_cdef_ok = pcall(function()
+    ffi.cdef[[ int usleep(unsigned int usec); ]]
+end)
+
+local function runtime_sleep(seconds)
+    seconds = tonumber(seconds or 0) or 0
+    if seconds <= 0 then
+        return
+    end
+
+    if runtime_sleep_cdef_ok then
+        ffi.C.usleep(math.floor(seconds * 1000000))
+    else
+        -- Fallback. This is less efficient because it starts /bin/sh,
+        -- but it keeps the experimental fork usable if usleep cdef fails.
+        os.execute("sleep " .. tostring(seconds))
+    end
+end
+
+local function runtime_file_exists(path)
+    if not path then
+        return false
+    end
+
+    local f = io.open(path, "r")
+    if f then
+        f:close()
+        return true
+    end
+
+    return false
+end
+
+local function runtime_read_number_file(path)
+    if not path then
+        return nil
+    end
+
+    local f = io.open(path, "r")
+    if not f then
+        return nil
+    end
+
+    local line = f:read("*l")
+    f:close()
+
+    if not line then
+        return nil
+    end
+
+    line = tostring(line):gsub("^%s+", ""):gsub("%s+$", "")
+    if line == "" then
+        return nil
+    end
+
+    return tonumber(line)
+end
+
+local function runtime_apply_retune(source)
+    if not source.retune_file then
+        return
+    end
+
+    local requested_hz = runtime_read_number_file(source.retune_file)
+    if not requested_hz then
+        return
+    end
+
+    -- Keep the external control file human/simple: it contains the station
+    -- or desired tuned frequency. The source adds retune_offset internally
+    -- so offset-tuned AM/FM receiver scripts can keep their TunerBlock
+    -- offset convention.
+    requested_hz = math.floor(requested_hz + 0.5)
+
+    if source.runtime_last_retune_hz == requested_hz then
+        return
+    end
+
+    local offset_hz = tonumber(source.retune_offset or 0) or 0
+    local hardware_center_hz = requested_hz + offset_hz
+
+    source.active_rx_channel.tunerParams.rfFreq.rfHz = hardware_center_hz
+
+    local ret = libsdrplay_api.sdrplay_api_Update(
+        source.device.dev,
+        source.active_tuner,
+        ffi.C.sdrplay_api_Update_Tuner_Frf,
+        ffi.C.sdrplay_api_Update_Ext1_None
+    )
+
+    if ret ~= ffi.C.sdrplay_api_Success then
+        error("sdrplay_api_Update(Tuner_Frf): " ..
+              libsdrplay_format_error(ret, source.device))
+    end
+
+    source.runtime_last_retune_hz = requested_hz
+
+    io.stderr:write(string.format(
+        "[SDRplaySource] runtime retune: requested=%u Hz offset=%d Hz center=%u Hz\n",
+        requested_hz,
+        offset_hz,
+        hardware_center_hz
+    ))
+end
+
 local function event_callback_factory()
     local ffi = require('ffi')
     local radio = require('radio')
@@ -1182,12 +1338,50 @@ function SDRplaySource:run()
         debug.printf("[SDRplaySource] RSPduo input update applied after Init()\n")
     end
 
-    -- Wait for shutdown from control socket
-    while true do
-        -- Read control socket
-        local _, _, shutdown = pipe_mux:read()
-        if shutdown then
-            break
+    -- Wait for shutdown.
+    --
+    -- Normal upstream-style behavior:
+    --   If no runtime control files are configured, keep LuaRadio's normal
+    --   control-socket shutdown path.
+    --
+    -- Experimental runtime-control behavior:
+    --   If retune_file and/or stop_file are configured, poll those files
+    --   directly. This lets a simple Qt/control-head process retune the
+    --   SDRplaySource by writing a frequency to /tmp/rspduo_freq_hz and
+    --   request a softer shutdown by touching /tmp/rspduo_stop.
+    if self.retune_file or self.stop_file then
+        io.stderr:write("[SDRplaySource] experimental runtime file control enabled\n")
+
+        if self.retune_file then
+            io.stderr:write("[SDRplaySource] retune_file=" .. tostring(self.retune_file) .. "\n")
+        end
+
+        if self.stop_file then
+            io.stderr:write("[SDRplaySource] stop_file=" .. tostring(self.stop_file) .. "\n")
+
+            -- Remove stale stop-file from a previous run. Otherwise the
+            -- source would start and immediately stop.
+            os.remove(self.stop_file)
+        end
+
+        while true do
+            if self.stop_file and runtime_file_exists(self.stop_file) then
+                io.stderr:write("[SDRplaySource] stop file detected; shutting down\n")
+                os.remove(self.stop_file)
+                break
+            end
+
+            runtime_apply_retune(self)
+            runtime_sleep(self.runtime_poll_interval)
+        end
+    else
+        -- Wait for shutdown from control socket
+        while true do
+            -- Read control socket
+            local _, _, shutdown = pipe_mux:read()
+            if shutdown then
+                break
+            end
         end
     end
 
@@ -1198,9 +1392,36 @@ function SDRplaySource:run()
     end
 
     -- Release device
-    ret = libsdrplay_api.sdrplay_api_ReleaseDevice(self.device)
-    if ret ~= ffi.C.sdrplay_api_Success then
-        error("sdrplay_api_ReleaseDevice(): " .. libsdrplay_format_error(ret, self.device))
+    -- Release the SDRplay device.
+    --
+    -- Experimental runtime-control note:
+    --   With file-driven soft-stop, the SDRplay service can occasionally
+    --   time out during ReleaseDevice() even though the stream has already
+    --   been stopped and the program is shutting down. Treat that as a
+    --   shutdown warning instead of a hard LuaRadio block crash.
+    local release_ok = false
+    
+    for release_attempt = 1, 3 do
+        ret = libsdrplay_api.sdrplay_api_ReleaseDevice(self.device.dev)
+    
+        if ret == ffi.C.sdrplay_api_Success then
+            release_ok = true
+            break
+        end
+    
+        io.stderr:write(string.format(
+            "[SDRplaySource] ReleaseDevice attempt %d failed: %s\n",
+            release_attempt,
+            libsdrplay_format_error(ret, self.device)
+        ))
+    
+        runtime_sleep(0.25)
+    end
+    
+    if not release_ok then
+        io.stderr:write(
+            "[SDRplaySource] WARNING: ReleaseDevice did not respond cleanly; continuing shutdown anyway\n"
+        )
     end
 
     -- Close API
