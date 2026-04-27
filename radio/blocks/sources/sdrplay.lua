@@ -6,10 +6,27 @@
 -- @block SDRplaySource
 -- @tparam number frequency Tuning frequency in Hz
 -- @tparam number rate Sample rate in Hz
--- @tparam[opt={}] table options Additional options, specifying:
+-- @tparam[opt={}] table options Additional startup options, specifying:
 --      * `gain_reduction` (int, default 40 dB, range of 20 to 59 dB)
 --      * `bandwidth` (number, default closest, choice of 0.200 MHz, 0.300 MHz,
 --        0.600 MHz, 1.536 MHz, 5.000 MHz, 6.000 MHz, 7.000 MHz, 8.000 MHz)
+--      * `rspduo_input` (string, RSPduo only, default `"tuner1_50ohm"`, choice
+--        of `"tuner1_50ohm"`, `"tuner1_hiz"`, `"tuner2_50ohm"`)
+--      * `bias_t` (bool, default false, where supported by hardware)
+--      * `rf_notch` (bool, default false, where supported by hardware)
+--      * `dab_notch` (bool, default false, where supported by hardware)
+--      * `ext_ref_output` (bool, default false, RSP2/RSPduo where supported)
+--      * `am_notch` (bool, default false, RSPduo only)
+--      * `rsp2_input` (string, RSP2 only, choice of `"antenna_a"`,
+--        `"antenna_b"`, `"amport_1"`, `"amport_2"`)
+--      * `rspdx_antenna` (string, RSPdx only, choice of `"antenna_a"`,
+--        `"antenna_b"`, `"antenna_c"`)
+--      * `rspdx_hdr_enable` (bool, default false, RSPdx only)
+--      * `rspdx_hdr_bandwidth` (string, default `"1.700"`, RSPdx only, choice
+--        of `"0.200"`, `"0.500"`, `"1.200"`, `"1.700"`)
+--
+-- Model-specific options are applied at source startup and are rejected on
+-- unsupported hardware instead of being silently ignored.
 --
 -- @signature > out:ComplexFloat32
 --
@@ -22,6 +39,46 @@
 --
 -- -- Source samples from 15 MHz sampled at 10 MHz, with 30 dB gain reduction
 -- local src = radio.SDRplaySource(15e6, 10e6, {gain_reduction = 30})
+--
+-- -- Source samples from the RSPduo Tuner 1 Hi-Z input
+-- local src = radio.SDRplaySource(760e3, 2e6, {rspduo_input = "tuner1_hiz"})
+--
+-- -- Source samples from the RSPduo Tuner 2 50-ohm input
+-- local src = radio.SDRplaySource(144.390e6, 2e6, {rspduo_input = "tuner2_50ohm"})
+
+
+-- ------------------------------------------------------------
+-- SDRplaySource RSPduo / bandwidth cleanup notes
+--
+-- This file is based on LuaRadio's stock SDRplaySource.
+--
+-- Clean fixes included here:
+--
+--   1. The documented `bandwidth` option is applied correctly
+--      in the newer libsdrplay_api path.
+--
+--   2. Exact SDRplay bandwidth choices match correctly.
+--      Example:
+--        bandwidth = 0.600e6
+--      now selects 0.600 MHz, not the next lower 0.300 MHz.
+--
+--   3. RSPduo input selection is exposed at source startup:
+--        rspduo_input = "tuner1_50ohm"
+--        rspduo_input = "tuner1_hiz"
+--        rspduo_input = "tuner2_50ohm"
+--
+--   4. RSPduo Tuner 2 support selects Tuner B before
+--      sdrplay_api_SelectDevice().
+--
+--   5. Additional startup-only SDRplay API options are mapped
+--      for RSP1A, RSP2, RSPduo, and RSPdx where the API fields
+--      are already declared in this source.
+--
+-- Runtime retuning, soft-stop files, and GUI control-file polling
+-- are intentionally NOT included in this clean version because
+-- LuaRadio's stock block model configures blocks before the
+-- flowgraph runs.
+-- ------------------------------------------------------------
 
 local ffi = require('ffi')
 
@@ -39,8 +96,87 @@ function SDRplaySource:instantiate(frequency, rate, options)
     self.rate = assert(rate, "Missing argument #2 (rate)")
 
     self.options = options or {}
+
+    -- Convert optional Lua boolean options into predictable booleans.
+    --
+    -- If the option is nil, use the supplied default.
+    -- Any non-nil truthy value becomes true.
+    -- false stays false.
+    local function option_bool(value, default)
+        if value == nil then
+            return default
+        end
+
+        return value and true or false
+    end
+
     self.gain_reduction = self.options.gain_reduction or 40
     self.bandwidth = self.options.bandwidth
+
+    -- RSPduo input selection.
+    --
+    -- These names are intentionally physical/user-facing.
+    --
+    --   "tuner1_50ohm" = Tuner 1 50-ohm SMA input
+    --   "tuner1_hiz"   = Tuner 1 high-impedance input
+    --   "tuner2_50ohm" = Tuner 2 50-ohm SMA input
+    --
+    -- For non-RSPduo devices this option is ignored unless a
+    -- non-default value is supplied, in which case initialize_sdrplay()
+    -- will reject it after hardware identification.
+    self.rspduo_input = self.options.rspduo_input or "tuner1_50ohm"
+
+    -- --------------------------------------------------------
+    -- Additional SDRplay API startup options.
+    --
+    -- These are startup-time options only. They do not imply runtime
+    -- control, because LuaRadio's normal block model configures blocks
+    -- before the flowgraph starts.
+    --
+    -- Shared where supported:
+    --   bias_t = true/false
+    --   rf_notch = true/false
+    --   dab_notch = true/false
+    --   ext_ref_output = true/false
+    --
+    -- RSPduo only:
+    --   am_notch = true/false
+    --
+    -- RSP2 only:
+    --   rsp2_input = "antenna_a"
+    --   rsp2_input = "antenna_b"
+    --   rsp2_input = "amport_1"
+    --   rsp2_input = "amport_2"
+    --
+    -- RSPdx only:
+    --   rspdx_antenna = "antenna_a"
+    --   rspdx_antenna = "antenna_b"
+    --   rspdx_antenna = "antenna_c"
+    --
+    --   rspdx_hdr_enable = true/false
+    --   rspdx_hdr_bandwidth = "0.200"
+    --   rspdx_hdr_bandwidth = "0.500"
+    --   rspdx_hdr_bandwidth = "1.200"
+    --   rspdx_hdr_bandwidth = "1.700"
+    -- --------------------------------------------------------
+    self.bias_t = option_bool(self.options.bias_t, false)
+    self.rf_notch = option_bool(self.options.rf_notch, false)
+    self.dab_notch = option_bool(self.options.dab_notch, false)
+    self.ext_ref_output = option_bool(self.options.ext_ref_output, false)
+
+    self.am_notch = option_bool(self.options.am_notch, false)
+
+    self.rsp2_input = self.options.rsp2_input
+
+    self.rspdx_antenna = self.options.rspdx_antenna
+    self.rspdx_hdr_enable = option_bool(self.options.rspdx_hdr_enable, false)
+
+    -- Use "1.700" as the normal RSPdx HDR bandwidth default, but also
+    -- remember whether the user explicitly supplied the option. That lets
+    -- non-RSPdx hardware reject rspdx_hdr_bandwidth instead of quietly
+    -- accepting an RSPdx-only option.
+    self.rspdx_hdr_bandwidth_supplied = self.options.rspdx_hdr_bandwidth ~= nil
+    self.rspdx_hdr_bandwidth = self.options.rspdx_hdr_bandwidth or "1.700"
 
     self:add_type_signature({}, {block.Output("out", types.ComplexFloat32)})
 end
@@ -535,9 +671,9 @@ local function libsdrplay_compute_bandwidth_closest(bandwidth)
         ffi.C.sdrplay_api_BW_0_300, ffi.C.sdrplay_api_BW_0_200,
     }
 
-    -- Return closest API bandwidth that is less than specified one
+    -- Return closest API bandwidth that is less than or equal to the specified one
     for _, api_bandwidth in ipairs(libsdrplay_bandwidths) do
-        if api_bandwidth < bandwidth/1e3 then
+        if api_bandwidth <= bandwidth/1e3 then
             return api_bandwidth
         end
     end
@@ -606,6 +742,39 @@ function SDRplaySource:initialize_sdrplay()
     end
 
     -- Select first device
+
+    -- --------------------------------------------------------
+    -- RSPduo tuner selection.
+    --
+    -- Tuner 1 50-ohm and Tuner 1 Hi-Z are both Tuner A paths.
+    -- Tuner 2 50-ohm is Tuner B and must be selected before
+    -- sdrplay_api_SelectDevice().
+    -- --------------------------------------------------------
+    self.active_tuner = ffi.C.sdrplay_api_Tuner_A
+    self.active_tuner_name = "A"
+
+    if devices[0].hwVer == ffi.C.SDRPLAY_RSPduo_ID then
+        devices[0].rspDuoMode = ffi.C.sdrplay_api_RspDuoMode_Single_Tuner
+
+        if self.rspduo_input == "tuner2_50ohm" then
+            self.active_tuner = ffi.C.sdrplay_api_Tuner_B
+            self.active_tuner_name = "B"
+        elseif self.rspduo_input == "tuner1_50ohm" or
+               self.rspduo_input == "tuner1_hiz" then
+            self.active_tuner = ffi.C.sdrplay_api_Tuner_A
+            self.active_tuner_name = "A"
+        else
+            error("SDRplaySource: invalid rspduo_input option: " ..
+                  tostring(self.rspduo_input))
+        end
+
+        devices[0].tuner = self.active_tuner
+        devices[0].rspDuoSampleFreq = 0
+
+        debug.printf("[SDRplaySource] RSPduo mode: Single Tuner, Tuner %s\n",
+            self.active_tuner_name)
+    end
+
     ret = libsdrplay_api.sdrplay_api_SelectDevice(devices[0])
     if ret ~= ffi.C.sdrplay_api_Success then
         error("sdrplay_api_SelectDevice(): " .. libsdrplay_format_error(ret))
@@ -644,20 +813,262 @@ function SDRplaySource:initialize_sdrplay()
         error("sdrplay_api_GetDeviceParams(): " .. libsdrplay_format_error(ret, self.device))
     end
 
+    -- Save device parameters for this source instance.
+    self.device_params = device_params
+
+    -- Select active RX channel.
+    --
+    -- Tuner A uses rxChannelA.
+    -- Tuner B uses rxChannelB.
+    self.active_rx_channel = device_params[0].rxChannelA
+
+    if self.device.hwVer == ffi.C.SDRPLAY_RSPduo_ID and
+       self.active_tuner == ffi.C.sdrplay_api_Tuner_B then
+        self.active_rx_channel = device_params[0].rxChannelB
+    end
+
+    if self.active_rx_channel == nil then
+        error("SDRplaySource: active RX channel pointer is nil")
+    end
+
     -- Compute API bandwidth parameter
     local api_bandwidth = self.bandwidth and libsdrplay_compute_bandwidth_closest(self.bandwidth) or libsdrplay_compute_bandwidth_closest(self.rate)
 
     debug.printf("[SDRplaySource] Frequency: %u Hz, Sample rate: %u Hz\n", self.frequency, self.rate)
     debug.printf("[SDRplaySource] Requested Bandwidth: %u Hz, Actual Bandwidth: %u Hz\n", self.bandwidth or self.rate, api_bandwidth*1e3)
 
-    -- Configure device parameters
+    -- Configure device parameters.
     device_params[0].devParams.fsFreq.fsHz = self.rate
-    device_params[0].rxChannelA.tunerParams.bwType = libsdrplay_compute_bandwidth_closest(self.rate)
-    device_params[0].rxChannelA.tunerParams.ifType = ffi.C.sdrplay_api_IF_Zero
-    device_params[0].rxChannelA.tunerParams.loMode = ffi.C.sdrplay_api_LO_Auto
-    device_params[0].rxChannelA.tunerParams.gain.gRdB = self.gain_reduction
-    device_params[0].rxChannelA.tunerParams.gain.minGr = ffi.C.sdrplay_api_NORMAL_MIN_GR
-    device_params[0].rxChannelA.tunerParams.rfFreq.rfHz = self.frequency
+
+    -- Apply the computed bandwidth.
+    --
+    -- The stock source computed api_bandwidth above, but the newer
+    -- libsdrplay_api path applied bandwidth based on self.rate instead.
+    -- This makes the documented bandwidth option control bwType.
+    self.active_rx_channel.tunerParams.bwType = api_bandwidth
+
+    self.active_rx_channel.tunerParams.ifType = ffi.C.sdrplay_api_IF_Zero
+    self.active_rx_channel.tunerParams.loMode = ffi.C.sdrplay_api_LO_Auto
+    self.active_rx_channel.tunerParams.gain.gRdB = self.gain_reduction
+    self.active_rx_channel.tunerParams.gain.minGr = ffi.C.sdrplay_api_NORMAL_MIN_GR
+    self.active_rx_channel.tunerParams.rfFreq.rfHz = self.frequency
+
+    -- --------------------------------------------------------
+    -- RSPduo input selection.
+    --
+    -- Tuner 1 50-ohm and Tuner 1 Hi-Z are both Tuner A paths.
+    -- They are selected through tuner1AmPortSel.
+    --
+    -- Tuner 2 50-ohm is Tuner B. It is selected before
+    -- sdrplay_api_SelectDevice(), not through tuner1AmPortSel.
+    -- --------------------------------------------------------
+    if self.device.hwVer == ffi.C.SDRPLAY_RSPduo_ID then
+        if self.rspduo_input == "tuner1_hiz" then
+            self.active_rx_channel.rspDuoTunerParams.tuner1AmPortSel =
+                ffi.C.sdrplay_api_RspDuo_AMPORT_1
+
+            debug.printf("[SDRplaySource] RSPduo input: Tuner 1 Hi-Z\n")
+
+        elseif self.rspduo_input == "tuner1_50ohm" then
+            self.active_rx_channel.rspDuoTunerParams.tuner1AmPortSel =
+                ffi.C.sdrplay_api_RspDuo_AMPORT_2
+
+            debug.printf("[SDRplaySource] RSPduo input: Tuner 1 50 ohm\n")
+
+        elseif self.rspduo_input == "tuner2_50ohm" then
+            debug.printf("[SDRplaySource] RSPduo input: Tuner 2 50 ohm\n")
+
+        else
+            error("SDRplaySource: invalid rspduo_input option: " ..
+                  tostring(self.rspduo_input))
+        end
+
+    elseif self.rspduo_input ~= "tuner1_50ohm" then
+        error("SDRplaySource: rspduo_input is only valid on RSPduo hardware")
+    end
+
+    -- --------------------------------------------------------
+    -- Additional SDRplay model-specific startup options.
+    --
+    -- These settings are applied before sdrplay_api_Init().
+    -- They are intentionally hardware-model guarded.
+    -- --------------------------------------------------------
+    local function bool_byte(value)
+        return value and 1 or 0
+    end
+
+    local hw = self.device.hwVer
+
+    if hw == ffi.C.SDRPLAY_RSP1_ID then
+        -- Original RSP has no model-specific controls exposed here.
+        --
+        -- If a user explicitly asks for a feature that this model does
+        -- not support, fail clearly instead of silently doing nothing.
+        if self.bias_t or self.rf_notch or self.dab_notch or
+           self.ext_ref_output or self.am_notch or self.rsp2_input or
+           self.rspdx_antenna or self.rspdx_hdr_enable or
+           self.rspdx_hdr_bandwidth_supplied then
+            error("SDRplaySource: requested model-specific option is not supported on RSP1")
+        end
+
+    elseif hw == ffi.C.SDRPLAY_RSP1A_ID then
+        -- RSP1A model controls.
+        device_params[0].devParams.rsp1aParams.rfNotchEnable =
+            bool_byte(self.rf_notch)
+
+        device_params[0].devParams.rsp1aParams.rfDabNotchEnable =
+            bool_byte(self.dab_notch)
+
+        self.active_rx_channel.rsp1aTunerParams.biasTEnable =
+            bool_byte(self.bias_t)
+
+        debug.printf("[SDRplaySource] RSP1A options: bias_t=%s rf_notch=%s dab_notch=%s\n",
+            tostring(self.bias_t), tostring(self.rf_notch), tostring(self.dab_notch))
+
+        if self.ext_ref_output or self.am_notch or self.rsp2_input or
+           self.rspdx_antenna or self.rspdx_hdr_enable or
+           self.rspdx_hdr_bandwidth_supplied then
+            error("SDRplaySource: requested option is not supported on RSP1A")
+        end
+
+    elseif hw == ffi.C.SDRPLAY_RSP2_ID then
+        -- RSP2 input selection.
+        --
+        -- Keep nil/default behavior unchanged unless rsp2_input is supplied.
+        if self.rsp2_input ~= nil then
+            if self.rsp2_input == "antenna_a" then
+                self.active_rx_channel.rsp2TunerParams.antennaSel =
+                    ffi.C.sdrplay_api_Rsp2_ANTENNA_A
+
+            elseif self.rsp2_input == "antenna_b" then
+                self.active_rx_channel.rsp2TunerParams.antennaSel =
+                    ffi.C.sdrplay_api_Rsp2_ANTENNA_B
+
+            elseif self.rsp2_input == "amport_1" then
+                self.active_rx_channel.rsp2TunerParams.amPortSel =
+                    ffi.C.sdrplay_api_Rsp2_AMPORT_1
+
+            elseif self.rsp2_input == "amport_2" then
+                self.active_rx_channel.rsp2TunerParams.amPortSel =
+                    ffi.C.sdrplay_api_Rsp2_AMPORT_2
+
+            else
+                error("SDRplaySource: invalid rsp2_input option: " ..
+                      tostring(self.rsp2_input))
+            end
+
+            debug.printf("[SDRplaySource] RSP2 input: %s\n", self.rsp2_input)
+        end
+
+        self.active_rx_channel.rsp2TunerParams.biasTEnable =
+            bool_byte(self.bias_t)
+
+        self.active_rx_channel.rsp2TunerParams.rfNotchEnable =
+            bool_byte(self.rf_notch)
+
+        device_params[0].devParams.rsp2Params.extRefOutputEn =
+            bool_byte(self.ext_ref_output)
+
+        debug.printf("[SDRplaySource] RSP2 options: bias_t=%s rf_notch=%s ext_ref_output=%s\n",
+            tostring(self.bias_t), tostring(self.rf_notch), tostring(self.ext_ref_output))
+
+        if self.dab_notch or self.am_notch or self.rspdx_antenna or
+           self.rspdx_hdr_enable or self.rspdx_hdr_bandwidth_supplied then
+            error("SDRplaySource: requested option is not supported on RSP2")
+        end
+
+    elseif hw == ffi.C.SDRPLAY_RSPduo_ID then
+        -- RSPduo model controls.
+        self.active_rx_channel.rspDuoTunerParams.biasTEnable =
+            bool_byte(self.bias_t)
+
+        self.active_rx_channel.rspDuoTunerParams.tuner1AmNotchEnable =
+            bool_byte(self.am_notch)
+
+        self.active_rx_channel.rspDuoTunerParams.rfNotchEnable =
+            bool_byte(self.rf_notch)
+
+        self.active_rx_channel.rspDuoTunerParams.rfDabNotchEnable =
+            bool_byte(self.dab_notch)
+
+        device_params[0].devParams.rspDuoParams.extRefOutputEn =
+            bool_byte(self.ext_ref_output)
+
+        debug.printf("[SDRplaySource] RSPduo options: bias_t=%s rf_notch=%s dab_notch=%s am_notch=%s ext_ref_output=%s\n",
+            tostring(self.bias_t), tostring(self.rf_notch), tostring(self.dab_notch),
+            tostring(self.am_notch), tostring(self.ext_ref_output))
+
+        if self.rsp2_input or self.rspdx_antenna or self.rspdx_hdr_enable or
+           self.rspdx_hdr_bandwidth_supplied then
+            error("SDRplaySource: requested option is not supported on RSPduo")
+        end
+
+    elseif hw == ffi.C.SDRPLAY_RSPdx_ID then
+        -- RSPdx antenna selection.
+        --
+        -- Keep nil/default behavior unchanged unless rspdx_antenna is supplied.
+        if self.rspdx_antenna ~= nil then
+            if self.rspdx_antenna == "antenna_a" then
+                device_params[0].devParams.rspDxParams.antennaSel =
+                    ffi.C.sdrplay_api_RspDx_ANTENNA_A
+
+            elseif self.rspdx_antenna == "antenna_b" then
+                device_params[0].devParams.rspDxParams.antennaSel =
+                    ffi.C.sdrplay_api_RspDx_ANTENNA_B
+
+            elseif self.rspdx_antenna == "antenna_c" then
+                device_params[0].devParams.rspDxParams.antennaSel =
+                    ffi.C.sdrplay_api_RspDx_ANTENNA_C
+
+            else
+                error("SDRplaySource: invalid rspdx_antenna option: " ..
+                      tostring(self.rspdx_antenna))
+            end
+
+            debug.printf("[SDRplaySource] RSPdx antenna: %s\n", self.rspdx_antenna)
+        end
+
+        device_params[0].devParams.rspDxParams.hdrEnable =
+            bool_byte(self.rspdx_hdr_enable)
+
+        if self.rspdx_hdr_bandwidth == "0.200" then
+            self.active_rx_channel.rspDxTunerParams.hdrBw =
+                ffi.C.sdrplay_api_RspDx_HDRMODE_BW_0_200
+
+        elseif self.rspdx_hdr_bandwidth == "0.500" then
+            self.active_rx_channel.rspDxTunerParams.hdrBw =
+                ffi.C.sdrplay_api_RspDx_HDRMODE_BW_0_500
+
+        elseif self.rspdx_hdr_bandwidth == "1.200" then
+            self.active_rx_channel.rspDxTunerParams.hdrBw =
+                ffi.C.sdrplay_api_RspDx_HDRMODE_BW_1_200
+
+        elseif self.rspdx_hdr_bandwidth == "1.700" then
+            self.active_rx_channel.rspDxTunerParams.hdrBw =
+                ffi.C.sdrplay_api_RspDx_HDRMODE_BW_1_700
+
+        else
+            error("SDRplaySource: invalid rspdx_hdr_bandwidth option: " ..
+                  tostring(self.rspdx_hdr_bandwidth))
+        end
+
+        device_params[0].devParams.rspDxParams.biasTEnable =
+            bool_byte(self.bias_t)
+
+        device_params[0].devParams.rspDxParams.rfNotchEnable =
+            bool_byte(self.rf_notch)
+
+        device_params[0].devParams.rspDxParams.rfDabNotchEnable =
+            bool_byte(self.dab_notch)
+
+        debug.printf("[SDRplaySource] RSPdx options: bias_t=%s rf_notch=%s dab_notch=%s hdr_enable=%s hdr_bandwidth=%s\n",
+            tostring(self.bias_t), tostring(self.rf_notch), tostring(self.dab_notch),
+            tostring(self.rspdx_hdr_enable), tostring(self.rspdx_hdr_bandwidth))
+
+        if self.ext_ref_output or self.am_notch or self.rsp2_input then
+            error("SDRplaySource: requested option is not supported on RSPdx")
+        end
+    end
 end
 
 local function stream_callback_factory(...)
@@ -723,13 +1134,52 @@ function SDRplaySource:run()
     local stream_callback, stream_callback_state = async.callback(stream_callback_factory, unpack(self.outputs[1]:filenos()))
     local event_callback, event_callback_state = async.callback(event_callback_factory)
     local callback_fns = ffi.new("sdrplay_api_CallbackFnsT")
-    callback_fns.StreamACbFn = stream_callback
+    -- Stream callback assignment.
+    --
+    -- For most SDRplay devices, Stream A is sufficient.
+    --
+    -- For RSPduo single-tuner operation, especially Tuner B,
+    -- register both Stream A and Stream B callbacks and feed
+    -- either one into the same LuaRadio output pipe.
+    if self.device.hwVer == ffi.C.SDRPLAY_RSPduo_ID then
+        callback_fns.StreamACbFn = stream_callback
+        callback_fns.StreamBCbFn = stream_callback
+
+        debug.printf("[SDRplaySource] using Stream A/B callbacks, active tuner %s\n",
+            self.active_tuner_name or "?")
+    else
+        callback_fns.StreamACbFn = stream_callback
+    end
+
     callback_fns.EventCbFn = event_callback
 
     -- Start stream
     ret = libsdrplay_api.sdrplay_api_Init(self.device.dev, callback_fns, nil)
     if ret ~= ffi.C.sdrplay_api_Success then
         error("sdrplay_api_Init(): " .. libsdrplay_format_error(ret, self.device))
+    end
+
+    -- Re-apply RSPduo Tuner 1 AM-port selection after Init().
+    --
+    -- On real RSPduo hardware, applying tuner1AmPortSel before Init()
+    -- was not sufficient to make Hi-Z selection reliable.
+    --
+    -- Only do this for Tuner A. Tuner B does not use tuner1AmPortSel.
+    if self.device.hwVer == ffi.C.SDRPLAY_RSPduo_ID and
+       self.active_tuner == ffi.C.sdrplay_api_Tuner_A then
+        ret = libsdrplay_api.sdrplay_api_Update(
+            self.device.dev,
+            self.active_tuner,
+            ffi.C.sdrplay_api_Update_RspDuo_AmPortSelect,
+            ffi.C.sdrplay_api_Update_Ext1_None
+        )
+
+        if ret ~= ffi.C.sdrplay_api_Success then
+            error("sdrplay_api_Update(RspDuo_AmPortSelect): " ..
+                  libsdrplay_format_error(ret, self.device))
+        end
+
+        debug.printf("[SDRplaySource] RSPduo input update applied after Init()\n")
     end
 
     -- Wait for shutdown from control socket
@@ -861,9 +1311,9 @@ local function libmirsdrapi_compute_bandwidth_closest(bandwidth)
         ffi.C.mir_sdr_BW_0_300, ffi.C.mir_sdr_BW_0_200,
     }
 
-    -- Return closest API bandwidth that is less than specified one
+    -- Return closest API bandwidth that is less than or equal to the specified one
     for _, api_bandwidth in ipairs(libmirsdrapi_bandwidths) do
-        if api_bandwidth < bandwidth/1e3 then
+        if api_bandwidth <= bandwidth/1e3 then
             return api_bandwidth
         end
     end
